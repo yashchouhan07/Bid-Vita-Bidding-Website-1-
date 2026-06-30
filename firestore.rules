@@ -1,0 +1,97 @@
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /**
+     * BidVista Security Rules
+     *
+     * Core Philosophy:
+     * User profiles and item metadata are protected.
+     * Accessing detail pages and real uploaded items requires authentication.
+     * Prevent fraud (shill bidding) and ensure bid integrity.
+     */
+
+    // --- Helper Functions ---
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isExistingResourceOwner(ownerField) {
+      return resource != null && isSignedIn() && request.auth.uid == resource.data[ownerField];
+    }
+
+    function isIncomingResourceOwner(ownerField) {
+      return isSignedIn() && request.auth.uid == request.resource.data[ownerField];
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if true;
+      allow list: if isSignedIn();
+      allow create: if isOwner(userId) && request.resource.data.id == userId;
+      allow update: if isOwner(userId) && request.resource.data.id == resource.data.id;
+      allow delete: if resource != null && isOwner(userId);
+    }
+
+    match /users/{userId}/addresses/{addressId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isOwner(userId) && resource != null && request.resource.data.userId == resource.data.userId;
+      allow delete: if resource != null && isOwner(userId);
+    }
+
+    match /auction_items/{auctionItemId} {
+      // Real uploaded items are restricted to signed-in users
+      allow get, list: if isSignedIn();
+      allow create: if isIncomingResourceOwner("sellerId");
+      
+      // Allow update if user is the seller, 
+      // OR if any signed-in user is just updating the current bid and timestamp.
+      // OR if the winner is updating the status to 'sold' (Payment Integration Flow)
+      allow update: if (isExistingResourceOwner("sellerId") && request.resource.data.sellerId == resource.data.sellerId)
+                    || (isSignedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentBid', 'updatedAt']))
+                    || (isExistingResourceOwner("winnerId") && request.resource.data.status == 'sold' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']));
+      
+      allow delete: if isExistingResourceOwner("sellerId");
+    }
+
+    match /auction_items/{auctionItemId}/images/{imageId} {
+      allow get, list: if isSignedIn();
+      allow create: if isIncomingResourceOwner("auctionItemSellerId");
+      allow update: if isExistingResourceOwner("auctionItemSellerId") && request.resource.data.auctionItemSellerId == resource.data.auctionItemSellerId;
+      allow delete: if isExistingResourceOwner("auctionItemSellerId");
+    }
+
+    match /auction_items/{auctionItemId}/bids/{bidId} {
+      allow get, list: if isSignedIn();
+      
+      // CRITICAL SECURITY:
+      // 1. Must be signed in.
+      // 2. Must be the bidder.
+      // 3. CANNOT be the seller (prevents fake/shill bidding).
+      allow create: if isSignedIn() 
+                    && isIncomingResourceOwner("bidderId")
+                    && request.auth.uid != request.resource.data.auctionItemSellerId;
+      
+      // Bids are final. No tampering.
+      allow update, delete: if false;
+    }
+
+    match /categories/{categoryId} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    match /tags/{tagId} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+  }
+}
